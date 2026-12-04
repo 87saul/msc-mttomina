@@ -373,3 +373,34 @@ export async function guardarFrecuenciaEngrase(equipo: string, dias: number | nu
       .upsert({ equipo, dias, actualizado_por: usuario, actualizado_en: new Date().toISOString() }, { onConflict: "equipo" })
   );
 }
+
+// ---------------------------------------------------------------------------
+// Papelera de reciclaje (solo el administrador): registros eliminados de
+// trabajos, aceites, requerimientos y engrase, con quién y cuándo los eliminó.
+// La base de datos los guarda sola al eliminar (supabase/9_papelera.sql).
+export async function leerPapelera(): Promise<Fila[]> {
+  const filas = await revisar(
+    supabase.from("papelera").select("*").order("eliminado_en", { ascending: false }).range(0, 999)
+  );
+  return ((filas as Fila[]) || []).slice().sort((a, b) => String(b.eliminado_en).localeCompare(String(a.eliminado_en)));
+}
+
+// Devuelve el registro a su tabla (con el mismo id) y lo saca de la papelera.
+export async function restaurarPapelera(id: number | string): Promise<string> {
+  const { data, error } = await supabase.rpc("restaurar_papelera", { p_id: Number(id) });
+  if (error) throw error;
+  return data as string;
+}
+
+// Elimina definitivamente un registro de la papelera (ya no se puede recuperar).
+export async function eliminarDePapelera(id: number | string): Promise<void> {
+  const { error } = await supabase.rpc("eliminar_de_papelera", { p_id: Number(id) });
+  if (error) throw error;
+}
+
+// Vacía la papelera: todo (tabla = null) o solo un tipo. Devuelve cuántos borró.
+export async function vaciarPapelera(tabla: string | null = null): Promise<number> {
+  const { data, error } = await supabase.rpc("vaciar_papelera", { p_tabla: tabla });
+  if (error) throw error;
+  return Number(data) || 0;
+}

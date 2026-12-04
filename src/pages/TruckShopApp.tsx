@@ -2503,6 +2503,19 @@ export default function TruckShopApp() {
 
   // Si una escritura falla, se avisa y se vuelve a leer todo desde la base
   // de datos para que la pantalla muestre lo que realmente quedó guardado.
+  // Papelera: el registro restablecido vuelve a la lista sin recargar todo
+  // (el tiempo real también lo trae; esto asegura que aparezca al instante).
+  async function restauradoDePapelera(tabla, id) {
+    const setter = { trabajos: setTrabajos, aceites: setAceites, requerimientos: setRequerimientos, engrases: setEngrases }[tabla];
+    if (!setter) return;
+    try {
+      const fila = await db.leerRegistro(tabla, id);
+      if (fila) setter((prev) => (prev.some((r) => r.id === fila.id) ? prev.map((r) => (r.id === fila.id ? fila : r)) : [...prev, fila]));
+    } catch (e) {
+      cargarDatos();
+    }
+  }
+
   function errorYRecargar(e) {
     avisarError(e);
     cargarDatos();
@@ -3437,6 +3450,7 @@ export default function TruckShopApp() {
 
           {vistaActiva === "config" && (
             <Configuracion
+              onRestauradoPapelera={restauradoDePapelera}
               tiposAceite={tiposAceite}
               sistemasEquipo={sistemasEquipo}
               onAgregarTipoAceite={agregarTipoAceite}
@@ -10293,6 +10307,7 @@ function PanelAlmacenamiento() {
 }
 
 function Configuracion({
+  onRestauradoPapelera,
   ordenCuadrosPersonal,
   onCambiarOrdenCuadrosPersonal,
   tiposAceite,
@@ -10726,7 +10741,297 @@ function Configuracion({
         onToggle={onToggleSistemaEquipo}
         placeholder="Ej. Sistema hidráulico"
       />
+
+      {usuarioEnSesion.esAdmin && <PapeleraPanel onRestaurado={onRestauradoPapelera} />}
     </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Papelera de reciclaje (solo el administrador). Muestra todo lo eliminado
+// —trabajos, requerimientos, aceites y engrase— con quién lo eliminó y
+// cuándo, y permite restablecerlo si se eliminó por error.
+const PAPELERA_TIPOS = [
+  { clave: "trabajos", texto: "Trabajos", uno: "trabajo" },
+  { clave: "requerimientos", texto: "Requerimientos", uno: "requerimiento" },
+  { clave: "aceites", texto: "Aceites", uno: "registro de aceite" },
+  { clave: "engrases", texto: "Engrase", uno: "inspección de engrase" },
+];
+const OPERACION_ACEITE = { adicion: "Adición", cambio: "Cambio", derrame: "Derrame" };
+function fechaHoraLocal(iso) {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (isNaN(d)) return String(iso);
+  const n = (x) => String(x).padStart(2, "0");
+  return `${n(d.getDate())}/${n(d.getMonth() + 1)}/${d.getFullYear()} ${n(d.getHours())}:${n(d.getMinutes())}`;
+}
+// Resumen de una fila eliminada: [título, detalle]
+function resumenPapelera(tabla, d = {}) {
+  const ft = [d.fecha && formatoFecha(d.fecha), d.turno && textoTurno(d.turno)].filter(Boolean).join(" · ");
+  if (tabla === "trabajos")
+    return [
+      `Equipo ${d.equipo || "—"}${ft ? ` · ${ft}` : ""}${d.hora_inicio ? ` · ${d.hora_inicio}${d.hora_fin ? `–${d.hora_fin}` : ""}` : ""}`,
+      [d.sintoma_causa, d.descripcion].filter(Boolean).join(" — "),
+    ];
+  if (tabla === "aceites")
+    return [
+      `${OPERACION_ACEITE[d.tipo_operacion] || "Aceite"} · Equipo ${d.equipo || "—"}${ft ? ` · ${ft}` : ""}`,
+      [d.tipo_aceite, d.cantidad_litros !== null && d.cantidad_litros !== undefined && d.cantidad_litros !== "" ? `${d.cantidad_litros} L` : "", d.sistema_equipo, d.observaciones]
+        .filter(Boolean)
+        .join(" · "),
+    ];
+  if (tabla === "requerimientos")
+    return [
+      `${d.id || "Requerimiento"} · Equipo ${d.equipo || "—"}${d.fecha_solicitud ? ` · ${formatoFecha(String(d.fecha_solicitud).slice(0, 10))}` : ""}`,
+      [d.numero_parte, d.descripcion, d.cantidad ? `Cant. ${d.cantidad}` : "", d.solicitante && `Solicitó ${usuarioDoc(d.solicitante) || d.solicitante}`]
+        .filter(Boolean)
+        .join(" · "),
+    ];
+  if (tabla === "engrases")
+    return [
+      `Equipo ${d.equipo || "—"}${ft ? ` · ${ft}` : ""}`,
+      [d.resultado === "falla" ? "Falla" : "Sin observaciones", d.comentario, d.inspector && `Inspeccionó ${usuarioDoc(d.inspector) || d.inspector}`]
+        .filter(Boolean)
+        .join(" · "),
+    ];
+  return [tabla, ""];
+}
+
+function PapeleraPanel({ onRestaurado }) {
+  const [filas, setFilas] = useState(null); // null = cargando
+  const [error, setError] = useState("");
+  const [tipo, setTipo] = useState("todos");
+  const [texto, setTexto] = useState("");
+  const [preguntar, setPreguntar] = useState(null); // fila a restablecer
+  const [borrar, setBorrar] = useState(null); // fila a eliminar definitivamente
+  const [vaciar, setVaciar] = useState(false); // confirmar vaciar papelera
+  const [trabajando, setTrabajando] = useState(false);
+  const [listo, setListo] = useState("");
+  async function cargar() {
+    setError("");
+    try {
+      setFilas(await db.leerPapelera());
+    } catch (e) {
+      setFilas([]);
+      setError(db.mensajeError(e));
+    }
+  }
+  useEffect(() => {
+    cargar();
+  }, []);
+  async function restablecer() {
+    const f = preguntar;
+    setTrabajando(true);
+    try {
+      await db.restaurarPapelera(f.id);
+      setFilas((prev) => prev.filter((x) => x.id !== f.id));
+      const t = PAPELERA_TIPOS.find((x) => x.clave === f.tabla);
+      setListo(`Se restableció ${t ? `el ${t.uno}` : "el registro"} ${resumenPapelera(f.tabla, f.datos)[0]}.`);
+      onRestaurado && onRestaurado(f.tabla, f.registro_id);
+      setPreguntar(null);
+    } catch (e) {
+      setError(db.mensajeError(e));
+      setPreguntar(null);
+    } finally {
+      setTrabajando(false);
+    }
+  }
+  async function eliminarDefinitivo() {
+    const f = borrar;
+    setTrabajando(true);
+    try {
+      await db.eliminarDePapelera(f.id);
+      setFilas((prev) => prev.filter((x) => x.id !== f.id));
+      setListo(`Se eliminó definitivamente ${resumenPapelera(f.tabla, f.datos)[0]}.`);
+    } catch (e) {
+      setError(db.mensajeError(e));
+    } finally {
+      setTrabajando(false);
+      setBorrar(null);
+    }
+  }
+  async function vaciarTodo() {
+    setTrabajando(true);
+    try {
+      const n = await db.vaciarPapelera(tipo === "todos" ? null : tipo);
+      setFilas((prev) => prev.filter((x) => tipo !== "todos" && x.tabla !== tipo));
+      setListo(`Se eliminaron definitivamente ${n} registro${n === 1 ? "" : "s"}.`);
+    } catch (e) {
+      setError(db.mensajeError(e));
+    } finally {
+      setTrabajando(false);
+      setVaciar(false);
+    }
+  }
+  const lista = filas || [];
+  const cuenta = (c) => lista.filter((f) => c === "todos" || f.tabla === c).length;
+  const q = normalizarTexto(texto);
+  const visibles = lista.filter((f) => {
+    if (tipo !== "todos" && f.tabla !== tipo) return false;
+    if (!q) return true;
+    const [a, b] = resumenPapelera(f.tabla, f.datos);
+    return normalizarTexto(`${a} ${b} ${f.eliminado_por_usuario || ""} ${f.eliminado_por_nombre || ""}`).includes(q);
+  });
+  return (
+    <Panel titulo={`Papelera de reciclaje${filas ? ` (${lista.length})` : ""}`} colapsable>
+      <p className="ts-texto-dim ts-papelera-ayuda">
+        Todo lo que se elimina de Trabajos, Requerimientos, Aceites y Engrase queda aquí, con el usuario que lo eliminó y la fecha y hora. Solo el
+        administrador lo ve y puede restablecerlo o eliminarlo definitivamente.
+      </p>
+      <div className="ts-papelera-barra">
+        <div className="ts-segmento" role="tablist">
+          {[{ clave: "todos", texto: "Todos" }, ...PAPELERA_TIPOS].map((t) => (
+            <button
+              key={t.clave}
+              type="button"
+              role="tab"
+              className={"ts-segmento-op" + (tipo === t.clave ? " activo" : "")}
+              onClick={() => setTipo(t.clave)}
+            >
+              {t.texto} ({cuenta(t.clave)})
+            </button>
+          ))}
+        </div>
+        <input
+          type="search"
+          className="ts-papelera-buscar"
+          placeholder="Buscar equipo, texto o usuario"
+          value={texto}
+          onChange={(e) => setTexto(e.target.value)}
+        />
+        <button type="button" className="ts-btn-ghost" onClick={cargar} title="Volver a leer la papelera">
+          Actualizar
+        </button>
+        <button
+          type="button"
+          className="ts-btn ts-btn-peligro ts-papelera-vaciar"
+          disabled={!cuenta(tipo)}
+          onClick={() => setVaciar(true)}
+          title="Eliminar definitivamente todo lo que está en la papelera"
+        >
+          {tipo === "todos" ? "Vaciar papelera" : `Vaciar ${PAPELERA_TIPOS.find((x) => x.clave === tipo).texto.toLowerCase()}`}
+        </button>
+      </div>
+      {error && <div className="ts-verificaciones-error">{error}</div>}
+      {listo && (
+        <div className="ts-papelera-listo" onClick={() => setListo("")}>
+          {listo}
+        </div>
+      )}
+      {filas === null ? (
+        <div className="ts-vacio">Cargando…</div>
+      ) : !visibles.length ? (
+        <div className="ts-vacio">{lista.length ? "Nada coincide con el filtro." : "La papelera está vacía."}</div>
+      ) : (
+        <div className="ts-tabla-wrap">
+          <table className="ts-tabla ts-papelera-tabla">
+            <thead>
+              <tr>
+                <th>Tipo</th>
+                <th>Registro eliminado</th>
+                <th>Eliminado por</th>
+                <th>Fecha y hora</th>
+                <th aria-label="Acción" />
+              </tr>
+            </thead>
+            <tbody>
+              {visibles.map((f) => {
+                const [titulo, detalle] = resumenPapelera(f.tabla, f.datos);
+                const t = PAPELERA_TIPOS.find((x) => x.clave === f.tabla);
+                return (
+                  <tr key={f.id}>
+                    <td data-label="Tipo">
+                      <span className="ts-badge ts-badge-neutro-eng">{t ? t.texto : f.tabla}</span>
+                    </td>
+                    <td data-label="Registro">
+                      <div className="ts-papelera-titulo">{titulo}</div>
+                      {detalle && <div className="ts-papelera-detalle ts-clamp-2">{detalle}</div>}
+                    </td>
+                    <td data-label="Eliminado por">
+                      <b>{f.eliminado_por_usuario || "—"}</b>
+                      {f.eliminado_por_nombre && <div className="ts-texto-dim ts-papelera-nombre">{f.eliminado_por_nombre}</div>}
+                    </td>
+                    <td data-label="Fecha y hora" className="ts-mono">
+                      {fechaHoraLocal(f.eliminado_en)}
+                    </td>
+                    <td className="ts-papelera-accion">
+                      <button type="button" className="ts-btn-mini" onClick={() => setPreguntar(f)}>
+                        Restablecer
+                      </button>
+                      <button type="button" className="ts-btn-mini ts-btn-mini-alerta" onClick={() => setBorrar(f)}>
+                        Eliminar definitivamente
+                      </button>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+      {preguntar && (
+        <div className="ts-confirmar-cierre-fondo" onClick={() => !trabajando && setPreguntar(null)}>
+          <div className="ts-confirmar-cierre" role="alertdialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
+            <div className="ts-confirmar-cierre-titulo">
+              ¿Restablecer {(PAPELERA_TIPOS.find((x) => x.clave === preguntar.tabla) || { uno: "el registro" }).uno}?
+            </div>
+            <div className="ts-confirmar-cierre-texto">{resumenPapelera(preguntar.tabla, preguntar.datos)[0]}</div>
+            <div className="ts-confirmar-cierre-texto">
+              Volverá a aparecer en {(PAPELERA_TIPOS.find((x) => x.clave === preguntar.tabla) || { texto: "la app" }).texto} con todos sus datos y saldrá
+              de la papelera. Lo eliminó {preguntar.eliminado_por_usuario || "—"} el {fechaHoraLocal(preguntar.eliminado_en)}.
+            </div>
+            <div className="ts-confirmar-cierre-botones">
+              <button type="button" className="ts-btn-ghost" disabled={trabajando} onClick={() => setPreguntar(null)}>
+                Cancelar
+              </button>
+              <button type="button" className="ts-btn" disabled={trabajando} onClick={restablecer}>
+                {trabajando ? "Restableciendo…" : "Sí, restablecer"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {borrar && (
+        <div className="ts-confirmar-cierre-fondo" onClick={() => !trabajando && setBorrar(null)}>
+          <div className="ts-confirmar-cierre" role="alertdialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
+            <div className="ts-confirmar-cierre-titulo">¿Eliminar definitivamente?</div>
+            <div className="ts-confirmar-cierre-texto">{resumenPapelera(borrar.tabla, borrar.datos)[0]}</div>
+            <div className="ts-confirmar-cierre-texto">
+              <b>Ya no se podrá restablecer.</b> El registro se borra para siempre de la base de datos.
+            </div>
+            <div className="ts-confirmar-cierre-botones">
+              <button type="button" className="ts-btn-ghost" disabled={trabajando} onClick={() => setBorrar(null)}>
+                Cancelar
+              </button>
+              <button type="button" className="ts-btn ts-btn-peligro" disabled={trabajando} onClick={eliminarDefinitivo}>
+                {trabajando ? "Eliminando…" : "Sí, eliminar definitivamente"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {vaciar && (
+        <div className="ts-confirmar-cierre-fondo" onClick={() => !trabajando && setVaciar(false)}>
+          <div className="ts-confirmar-cierre" role="alertdialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
+            <div className="ts-confirmar-cierre-titulo">
+              {tipo === "todos" ? "¿Vaciar la papelera?" : `¿Vaciar ${PAPELERA_TIPOS.find((x) => x.clave === tipo).texto.toLowerCase()} de la papelera?`}
+            </div>
+            <div className="ts-confirmar-cierre-texto">
+              Se eliminarán definitivamente <b>{cuenta(tipo)}</b> registro{cuenta(tipo) === 1 ? "" : "s"}
+              {tipo === "todos" ? " (trabajos, requerimientos, aceites y engrase)" : ""}. <b>Ya no se podrán restablecer.</b>
+            </div>
+            <div className="ts-confirmar-cierre-botones">
+              <button type="button" className="ts-btn-ghost" disabled={trabajando} onClick={() => setVaciar(false)}>
+                Cancelar
+              </button>
+              <button type="button" className="ts-btn ts-btn-peligro" disabled={trabajando} onClick={vaciarTodo}>
+                {trabajando ? "Vaciando…" : "Sí, vaciar"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </Panel>
   );
 }
 
@@ -14017,6 +14322,37 @@ function Estilos() {
       .ts-alm-resultados { display: flex; flex-direction: column; gap: 12px; }
       .ts-alm-ficha { border: 1px solid var(--border); border-radius: 0; overflow: hidden; background: var(--panel); }
       .ts-eng-cuadro { width: min(560px, calc(100vw - 24px)); max-width: none; text-align: left; }
+      /* Papelera de reciclaje */
+      .ts-papelera-ayuda { margin: 0 0 12px; font-size: calc(12.5px * var(--ts-escala-fuente, 1)); }
+      .ts-papelera-barra { display: flex; flex-wrap: wrap; gap: 8px 10px; align-items: center; margin-bottom: 12px; }
+      .ts-papelera-barra .ts-segmento { flex-wrap: wrap; }
+      .ts-papelera-buscar { flex: 1 1 220px; min-width: 0; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--panel); color: var(--text); font: inherit; }
+      .ts-papelera-tabla td { vertical-align: top; }
+      .ts-papelera-titulo { font-weight: 600; }
+      .ts-papelera-detalle { color: var(--text-dim); font-size: calc(12.5px * var(--ts-escala-fuente, 1)); margin-top: 2px; max-width: 560px; }
+      .ts-papelera-nombre { font-size: calc(12px * var(--ts-escala-fuente, 1)); }
+      .ts-papelera-accion { text-align: right; white-space: nowrap; }
+      .ts-papelera-accion .ts-btn-mini + .ts-btn-mini { margin-left: 6px; }
+      .ts-papelera-vaciar { margin-left: auto; }
+      .ts-papelera-vaciar:disabled { opacity: 0.45; cursor: default; }
+      /* Papelera en celular: cada registro como tarjeta, botones abajo */
+      @media (max-width: 720px) {
+        .ts-papelera-tabla { min-width: 0 !important; }
+        .ts-papelera-tabla thead { display: none; }
+        .ts-papelera-tabla, .ts-papelera-tabla tbody { display: block; }
+        .ts-papelera-tabla tr { display: grid; grid-template-columns: 1fr auto; gap: 4px 10px; padding: 12px 2px; border-bottom: 1px solid var(--border); }
+        .ts-papelera-tabla td { display: block; padding: 0 !important; border: none !important; }
+        .ts-papelera-tabla td[data-label="Tipo"] { grid-column: 1; grid-row: 1; }
+        .ts-papelera-tabla td[data-label="Fecha y hora"] { grid-column: 2; grid-row: 1; text-align: right; font-size: calc(12px * var(--ts-escala-fuente, 1)); }
+        .ts-papelera-tabla td[data-label="Registro"] { grid-column: 1 / -1; grid-row: 2; }
+        .ts-papelera-tabla td[data-label="Eliminado por"] { grid-column: 1 / -1; grid-row: 3; font-size: calc(12.5px * var(--ts-escala-fuente, 1)); }
+        .ts-papelera-tabla td[data-label="Eliminado por"]::before { content: "Eliminado por: "; color: var(--text-dim); }
+        .ts-papelera-tabla td[data-label="Eliminado por"] .ts-papelera-nombre { display: inline; margin-left: 6px; }
+        .ts-papelera-tabla td.ts-papelera-accion { grid-column: 1 / -1; grid-row: 4; display: flex; gap: 8px; justify-content: flex-end; margin-top: 4px; }
+        .ts-papelera-accion .ts-btn-mini + .ts-btn-mini { margin-left: 0; }
+        .ts-papelera-vaciar { margin-left: 0; width: 100%; }
+      }
+      .ts-papelera-listo { padding: 8px 12px; margin-bottom: 10px; border-radius: 8px; background: color-mix(in srgb, var(--green, #16a34a) 12%, transparent); color: var(--text); cursor: pointer; font-size: calc(13px * var(--ts-escala-fuente, 1)); }
       .ts-eng-cuadro-cab { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; margin-bottom: 12px; }
       .ts-eng-cuadro-cab .ts-texto-dim { font-size: calc(12.5px * var(--ts-escala-fuente, 1)); margin-top: 2px; }
       .ts-eng-cuadro .ts-alm-ficha { margin-bottom: 12px; }

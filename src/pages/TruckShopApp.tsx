@@ -2202,6 +2202,8 @@ export default function TruckShopApp() {
   const [perfil, setPerfil] = useState(null);
   const [cargando, setCargando] = useState(false);
   const [errorCarga, setErrorCarga] = useState("");
+  // Sin internet: fecha y hora de la copia local que se está mostrando (solo consulta)
+  const [sinConexion, setSinConexion] = useState(null);
   const [datosListos, setDatosListos] = useState(false);
   const [aviso, setAviso] = useState("");
   const rol = (perfil && perfil.rol) || "Técnico";
@@ -2388,7 +2390,21 @@ export default function TruckShopApp() {
     setCargando(true);
     setErrorCarga("");
     try {
-      const d = await db.cargarTodo(sesion.user.id);
+      let d;
+      let copia = null;
+      try {
+        d = await db.cargarTodo(sesion.user.id);
+      } catch (e) {
+        // Sin señal: se abre la última copia guardada en el equipo (solo consulta)
+        copia = db.esErrorDeConexion(e) ? await db.leerCopiaLocal(sesion.user.id) : null;
+        if (!copia) throw e;
+        d = copia.datos;
+      }
+      if (copia) setSinConexion(copia.fecha);
+      else {
+        setSinConexion(null);
+        db.guardarCopiaLocal(sesion.user.id, d);
+      }
       if (!d.perfil) {
         setErrorCarga(
           "Tu usuario no tiene un perfil en la base de datos. Si eres el administrador, ejecuta el Script 2 (administrador) en Supabase con tu correo."
@@ -2561,6 +2577,15 @@ export default function TruckShopApp() {
     setMenuPerfilAbierto(false);
     window.location.reload();
   }
+
+  // Al volver la señal, se cargan los datos al día y se quita el aviso
+  const refSinConexion = useRef(null);
+  refSinConexion.current = sinConexion;
+  useEffect(() => {
+    const alVolver = () => refSinConexion.current && refCargarDatos.current && refCargarDatos.current();
+    window.addEventListener("online", alVolver);
+    return () => window.removeEventListener("online", alVolver);
+  }, []);
 
   async function cerrarSesion() {
     setConfirmarSalir(false);
@@ -3323,6 +3348,12 @@ export default function TruckShopApp() {
 
         <FiltrosContext.Provider value={contextoFiltros}>
         <main className="ts-content ts-content-con-nav-inferior">
+          {sinConexion && (
+            <div className="ts-sin-conexion" role="status">
+              <b>Sin conexión.</b> Mostrando los datos guardados el {fechaHoraLocal(sinConexion)}. Solo consulta: para registrar, editar o eliminar
+              espera a que vuelva la señal.
+            </div>
+          )}
           {vistaActiva === "dashboard" && (
             <Dashboard
               indicadores={indicadores}
@@ -14322,6 +14353,8 @@ function Estilos() {
       .ts-alm-resultados { display: flex; flex-direction: column; gap: 12px; }
       .ts-alm-ficha { border: 1px solid var(--border); border-radius: 0; overflow: hidden; background: var(--panel); }
       .ts-eng-cuadro { width: min(560px, calc(100vw - 24px)); max-width: none; text-align: left; }
+      /* Aviso sin conexión (copia local, solo consulta) */
+      .ts-sin-conexion { margin: 0 0 14px; padding: 10px 14px; border-radius: 8px; border: 1px solid #b7791f; background: color-mix(in srgb, #f6c344 22%, var(--panel)); color: var(--text); font-size: calc(13.5px * var(--ts-escala-fuente, 1)); line-height: 1.4; }
       /* Papelera de reciclaje */
       .ts-papelera-ayuda { margin: 0 0 12px; font-size: calc(12.5px * var(--ts-escala-fuente, 1)); }
       .ts-papelera-barra { display: flex; flex-wrap: wrap; gap: 8px 10px; align-items: center; margin-bottom: 12px; }

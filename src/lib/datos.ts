@@ -1,5 +1,7 @@
 // Capa de datos: todas las lecturas y escrituras a Supabase pasan por aquí.
 import { supabase, correoDeUsuario } from "./supabase";
+import { borrarCopiasLocales } from "./copiaLocal";
+export { guardarCopiaLocal, leerCopiaLocal, esErrorDeConexion } from "./copiaLocal";
 
 type Fila = Record<string, any>;
 
@@ -123,6 +125,8 @@ export async function iniciarSesion(usuario: string, contrasena: string): Promis
 }
 
 export async function cerrarSesion() {
+  // La copia para consultar sin internet se borra al salir (equipos compartidos).
+  await borrarCopiasLocales();
   await supabase.auth.signOut();
 }
 
